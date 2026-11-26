@@ -2,6 +2,7 @@
 <html lang="ru">
 <head>
 <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Менеджер задач</title>
 <style>
     body { font-family: system-ui, sans-serif; max-width: 820px; margin: 20px auto; padding: 0 16px; }
@@ -10,22 +11,25 @@
     .task.completed strong { text-decoration: line-through; color: #888; }
     button { cursor: pointer; }
     #stats { padding: 8px; background: #f4f4f4; margin-bottom: 12px; }
+    #error { padding: 8px; color: #b00020; }
+    .empty { padding: 8px; color: #666; }
 </style>
 </head>
 <body>
 <h1>Менеджер задач</h1>
 
 <div id="stats">Загрузка...</div>
+<div id="error" hidden></div>
+
+<form class="toolbar" id="addForm">
+    <input id="newTitle" placeholder="Название" aria-label="Название задачи" maxlength="200" />
+    <input id="newDesc"  placeholder="Описание" aria-label="Описание задачи" maxlength="2000" />
+    <button type="submit">Добавить</button>
+</form>
 
 <div class="toolbar">
-    <input id="newTitle" placeholder="Название" />
-    <input id="newDesc"  placeholder="Описание" />
-    <button onclick="addTask()">Добавить</button>
-</div>
-
-<div class="toolbar">
-    <input id="search" placeholder="Поиск..." oninput="searchTasks()" />
-    <select id="status" onchange="loadTasks()">
+    <input id="search" placeholder="Поиск..." aria-label="Поиск по названию" oninput="onSearchInput()" />
+    <select id="status" aria-label="Фильтр по статусу" onchange="reload()">
         <option value="all">Все</option>
         <option value="active">Активные</option>
         <option value="completed">Завершённые</option>
@@ -34,71 +38,187 @@
 
 <ul id="taskList" style="list-style:none; padding:0;"></ul>
 
+<div class="toolbar">
+    <button id="prevPage" type="button" onclick="changePage(-1)">&larr; Назад</button>
+    <span id="pageInfo"></span>
+    <button id="nextPage" type="button" onclick="changePage(1)">Вперёд &rarr;</button>
+</div>
+
 <script>
-async function loadTasks() {
-    const status = document.getElementById('status').value;
-    const res = await fetch(`/api/tasks?status=${status}&per_page=10`);
-    render(await res.json());
+const PER_PAGE = 10;
+let page = 1;
+let lastCount = 0;
+let reqSeq = 0;
+let searchTimer = null;
+
+function showError(msg) {
+    const box = document.getElementById('error');
+    box.textContent = msg || '';
+    box.hidden = !msg;
 }
 
-async function searchTasks() {
-    const q = document.getElementById('search').value;
-    const res = await fetch(`/api/tasks/search?q=${encodeURIComponent(q)}`);
-    render(await res.json());
+async function apiGet(url) {
+    const res = await fetch(url);
+    const data = await res.json().catch(() => null);
+    if (!res.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));
+    return data;
+}
+
+async function apiSend(url, method, body) {
+    const res = await fetch(url, {
+        method: method,
+        headers: {'Content-Type': 'application/json'},
+        body: body === undefined ? undefined : JSON.stringify(body)
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));
+    return data;
+}
+
+function tasksUrl() {
+    const status = document.getElementById('status').value;
+    const q = document.getElementById('search').value.trim();
+    const params = new URLSearchParams({status: status, page: page, per_page: PER_PAGE});
+    if (q) {
+        params.set('q', q);
+        return '/api/tasks/search?' + params;
+    }
+    return '/api/tasks?' + params;
+}
+
+async function loadTasks() {
+    const seq = ++reqSeq;
+    try {
+        const tasks = await apiGet(tasksUrl());
+        if (seq !== reqSeq) return;
+        if (!Array.isArray(tasks)) throw new Error('некорректный ответ сервера');
+        lastCount = tasks.length;
+        render(tasks);
+        showError('');
+    } catch (e) {
+        if (seq === reqSeq) showError('Не удалось загрузить задачи: ' + e.message);
+    }
 }
 
 function render(tasks) {
     const list = document.getElementById('taskList');
     list.innerHTML = '';
+    if (tasks.length === 0) {
+        const li = document.createElement('li');
+        li.className = 'empty';
+        li.textContent = 'Задач не найдено';
+        list.appendChild(li);
+        return;
+    }
     for (const t of tasks) {
         const li = document.createElement('li');
         li.className = 'task' + (t.completed ? ' completed' : '');
-        // BUG 9: XSS — пользовательские данные вставляются без экранирования
-        li.innerHTML = `
-            <div><strong>${t.title}</strong> — ${t.description}</div>
-            <div>
-                <button onclick="toggle(${t.id}, ${t.completed})">${t.completed ? 'Вернуть' : 'Готово'}</button>
-                <button onclick="del(${t.id})">Удалить</button>
-            </div>`;
+
+        const text = document.createElement('div');
+        const strong = document.createElement('strong');
+        strong.textContent = t.title;
+        text.appendChild(strong);
+        text.appendChild(document.createTextNode(' — ' + (t.description || '')));
+
+        const actions = document.createElement('div');
+        const toggleBtn = document.createElement('button');
+        toggleBtn.type = 'button';
+        toggleBtn.textContent = t.completed ? 'Вернуть' : 'Готово';
+        toggleBtn.addEventListener('click', () => toggle(t.id, t.completed));
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.textContent = 'Удалить';
+        delBtn.addEventListener('click', () => del(t.id));
+        actions.appendChild(toggleBtn);
+        actions.appendChild(delBtn);
+
+        li.appendChild(text);
+        li.appendChild(actions);
         list.appendChild(li);
     }
 }
 
-async function addTask() {
-    const title = document.getElementById('newTitle').value;
-    const description = document.getElementById('newDesc').value;
-    await fetch('/api/tasks', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({title, description})
-    });
-    document.getElementById('newTitle').value = '';
-    document.getElementById('newDesc').value  = '';
-    loadTasks(); loadStats();
+async function addTask(event) {
+    if (event) event.preventDefault();
+    const titleEl = document.getElementById('newTitle');
+    const descEl = document.getElementById('newDesc');
+    const title = titleEl.value.trim();
+    if (!title) {
+        showError('Название задачи не может быть пустым');
+        titleEl.focus();
+        return;
+    }
+    try {
+        await apiSend('/api/tasks', 'POST', {title: title, description: descEl.value.trim()});
+        titleEl.value = '';
+        descEl.value = '';
+        page = 1;
+        await refresh();
+    } catch (e) {
+        showError('Не удалось добавить задачу: ' + e.message);
+    }
 }
 
 async function toggle(id, completed) {
-    await fetch(`/api/tasks/${id}`, {
-        method: 'PUT',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({completed: completed ? 0 : 1})
-    });
-    loadTasks(); loadStats();
+    try {
+        await apiSend('/api/tasks/' + Number(id), 'PUT', {completed: completed ? 0 : 1});
+        await refresh();
+    } catch (e) {
+        showError('Не удалось обновить задачу: ' + e.message);
+    }
 }
 
 async function del(id) {
-    await fetch(`/api/tasks/${id}`, {method: 'DELETE'});
-    loadTasks(); loadStats();
+    if (!confirm('Удалить задачу безвозвратно?')) return;
+    try {
+        await apiSend('/api/tasks/' + Number(id), 'DELETE');
+        await refresh();
+    } catch (e) {
+        showError('Не удалось удалить задачу: ' + e.message);
+    }
 }
 
 async function loadStats() {
-    const res = await fetch('/api/stats');
-    const s = await res.json();
-    document.getElementById('stats').textContent =
-        `Всего: ${s.total} | Завершено: ${s.completed} | Активных: ${s.active} | Прогресс: ${s.rate}%`;
+    try {
+        const s = await apiGet('/api/stats');
+        document.getElementById('stats').textContent =
+            'Всего: ' + s.total + ' | Завершено: ' + s.completed +
+            ' | Активных: ' + s.active + ' | Прогресс: ' + Number(s.rate).toFixed(1) + '%';
+    } catch (e) {
+        document.getElementById('stats').textContent = 'Статистика недоступна';
+    }
 }
 
-loadTasks(); loadStats();
+function updatePager() {
+    document.getElementById('pageInfo').textContent = 'Стр. ' + page;
+    document.getElementById('prevPage').disabled = page <= 1;
+    document.getElementById('nextPage').disabled = lastCount < PER_PAGE;
+}
+
+async function refresh() {
+    await loadTasks();
+    await loadStats();
+    updatePager();
+}
+
+function reload() {
+    page = 1;
+    refresh();
+}
+
+async function changePage(delta) {
+    page = Math.max(1, page + delta);
+    await loadTasks();
+    updatePager();
+}
+
+function onSearchInput() {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => { page = 1; loadTasks().then(updatePager); }, 300);
+}
+
+document.getElementById('addForm').addEventListener('submit', addTask);
+reload();
 </script>
 </body>
 </html>
